@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ProductOut(BaseModel):
@@ -19,6 +19,13 @@ class ProductOut(BaseModel):
 class QuoteCreate(BaseModel):
     customer_name: Optional[str] = None
     raw_boq: str
+
+
+class LineUpdate(BaseModel):
+    product_id: Optional[int] = None
+    quantity: Optional[Decimal] = Field(default=None, gt=0)
+    unit: Optional[str] = None
+    confirm: bool = False
 
 
 class QuoteLineOut(BaseModel):

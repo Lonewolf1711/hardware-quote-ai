@@ -30,6 +30,12 @@ def test_size_picks_the_right_product():
     assert product.sku == "HW-004"
 
 
+def test_other_size_picks_the_other_product():
+    product, status = match_product("Telescopic channel 20 inch", make_products())
+    assert status == "matched"
+    assert product.sku == "HW-005"
+
+
 def test_partial_overlap_needs_review():
     product, status = match_product("Drawer slide 18 inch", make_products())
     assert status == "needs_review"
@@ -52,3 +58,28 @@ def test_top_candidates_puts_best_first():
     candidates = top_candidates("Telescopic channel 18 inch", make_products(), limit=3)
     assert candidates[0].sku == "HW-004"
     assert len(candidates) == 3
+
+
+def test_different_size_is_never_auto_matched():
+    product, status = match_product("Telescopic channel 22 inch", make_products())
+    assert status == "needs_review"
+
+
+def test_different_mm_size_is_never_auto_matched():
+    product, status = match_product("Soft close hinge 45mm", make_products())
+    assert status == "needs_review"
+
+
+def test_measurement_spacing_does_not_matter():
+    products = make_products() + [
+        Product(
+            id=6,
+            sku="HW-007",
+            name="Cabinet handle 128mm steel",
+            unit="pcs",
+            price=Decimal("150"),
+        )
+    ]
+    product, status = match_product("Cabinet handle 128 mm steel", products)
+    assert status == "matched"
+    assert product.sku == "HW-007"

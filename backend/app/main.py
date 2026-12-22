@@ -3,6 +3,7 @@ import io
 from decimal import Decimal, InvalidOperation
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -11,11 +12,13 @@ from .ai_matcher import ai_available, ai_match
 from .boq_parser import parse_boq
 from .database import Base, engine, get_db
 from .matcher import match_product, top_candidates
-from .schemas import ProductOut, QuoteCreate, QuoteOut
+from .schemas import LineUpdate, ProductOut, QuoteCreate, QuoteOut
 
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Hardware Quote AI")
+
+UNRESOLVED = ("needs_review", "unmatched")
 
 
 @app.get("/health")
@@ -95,6 +98,20 @@ def to_quote_out(quote: models.Quote) -> QuoteOut:
     return out
 
 
+def get_quote_or_404(db: Session, quote_id: int) -> models.Quote:
+    quote = db.get(models.Quote, quote_id)
+    if quote is None:
+        raise HTTPException(status_code=404, detail="Quote not found")
+    return quote
+
+
+def get_line_or_404(quote: models.Quote, line_id: int) -> models.QuoteLine:
+    line = next((l for l in quote.lines if l.id == line_id), None)
+    if line is None:
+        raise HTTPException(status_code=404, detail="Line not found")
+    return line
+
+
 @app.post("/quotes", response_model=QuoteOut)
 def create_quote(payload: QuoteCreate, db: Session = Depends(get_db)):
     parsed_lines = parse_boq(payload.raw_boq)
@@ -152,7 +169,112 @@ def create_quote(payload: QuoteCreate, db: Session = Depends(get_db)):
 
 @app.get("/quotes/{quote_id}", response_model=QuoteOut)
 def get_quote(quote_id: int, db: Session = Depends(get_db)):
-    quote = db.get(models.Quote, quote_id)
-    if quote is None:
-        raise HTTPException(status_code=404, detail="Quote not found")
+    return to_quote_out(get_quote_or_404(db, quote_id))
+
+
+@app.patch("/quotes/{quote_id}/lines/{line_id}", response_model=QuoteOut)
+def update_line(
+    quote_id: int,
+    line_id: int,
+    payload: LineUpdate,
+    db: Session = Depends(get_db),
+):
+    quote = get_quote_or_404(db, quote_id)
+    line = get_line_or_404(quote, line_id)
+
+    if payload.product_id is not None:
+        product = db.get(models.Product, payload.product_id)
+        if product is None:
+            raise HTTPException(status_code=404, detail="Product not found")
+        line.product_id = product.id
+        line.unit_price = product.price
+        line.match_status = "confirmed"  # a person chose this product
+
+    if payload.quantity is not None:
+        line.quantity = payload.quantity
+    if payload.unit:
+        line.unit = payload.unit
+
+    if payload.confirm:
+        if line.product_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot confirm a line that has no product. Pick a product first.",
+            )
+        line.match_status = "confirmed"
+
+    quote.status = "draft"  # any edit means the quote must be reviewed again
+    db.commit()
+    db.refresh(quote)
     return to_quote_out(quote)
+
+
+@app.delete("/quotes/{quote_id}/lines/{line_id}", response_model=QuoteOut)
+def delete_line(quote_id: int, line_id: int, db: Session = Depends(get_db)):
+    quote = get_quote_or_404(db, quote_id)
+    line = get_line_or_404(quote, line_id)
+
+    db.delete(line)
+    quote.status = "draft"
+    db.commit()
+    db.refresh(quote)
+    return to_quote_out(quote)
+
+
+@app.post("/quotes/{quote_id}/review", response_model=QuoteOut)
+def review_quote(quote_id: int, db: Session = Depends(get_db)):
+    quote = get_quote_or_404(db, quote_id)
+
+    if not quote.lines:
+        raise HTTPException(status_code=400, detail="Quote has no lines")
+
+    unresolved = [l.id for l in quote.lines if l.match_status in UNRESOLVED]
+    if unresolved:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Resolve these lines first (confirm, change the product, or delete): "
+                f"{unresolved}"
+            ),
+        )
+
+    quote.status = "reviewed"
+    db.commit()
+    db.refresh(quote)
+    return to_quote_out(quote)
+
+
+def _fmt_qty(value: Decimal) -> str:
+    text = f"{value:f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+@app.get("/quotes/{quote_id}/export", response_class=PlainTextResponse)
+def export_quote(quote_id: int, db: Session = Depends(get_db)):
+    quote = get_quote_or_404(db, quote_id)
+    if quote.status != "reviewed":
+        raise HTTPException(
+            status_code=400, detail="Review the quote before exporting it."
+        )
+
+    out = to_quote_out(quote)
+    header = [f"QUOTE #{out.id}"]
+    if out.customer_name:
+        header.append(f"Customer: {out.customer_name}")
+    if out.created_at:
+        header.append(f"Date: {out.created_at.strftime('%d %b %Y')}")
+
+    rows = []
+    for number, line in enumerate(out.lines, start=1):
+        name = line.product.name if line.product else line.original_text
+        sku = f" ({line.product.sku})" if line.product else ""
+        qty = f"{_fmt_qty(line.quantity)} {line.unit}"
+        if line.unit_price is not None and line.line_total is not None:
+            detail = f"{qty} x {line.unit_price:,.2f} = {line.line_total:,.2f}"
+        else:
+            detail = f"{qty} (no price)"
+        rows.append(f"{number}. {name}{sku}\n   {detail}")
+
+    divider = "-" * 40
+    parts = header + [divider] + rows + [divider, f"Total: {out.total:,.2f}"]
+    return "\n".join(parts) + "\n"
